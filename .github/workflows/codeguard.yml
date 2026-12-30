@@ -1,4 +1,5 @@
-# CodeGuard reviews every pull request on this runner. CodeGuard's rules find the
+# CodeGuard reviews every pull request on this runner, and the whole repository when you
+# start it: Actions > CodeGuard > Run workflow. CodeGuard's rules find the
 # candidates here, and GitHub Copilot validates them. Your code is never sent to CodeGuard:
 # it gets rule ids, file paths, line numbers, package versions and verdicts.
 #
@@ -12,6 +13,12 @@ name: CodeGuard
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  workflow_dispatch:  # a full scan; the button appears once this file is on the default branch
+    inputs:
+      target_ref:
+        description: 'Branch, tag or full commit SHA to scan. Empty: the default branch.'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -20,41 +27,58 @@ permissions:
   copilot-requests: write  # Copilot with the workflow's own token (option 1)
 
 concurrency:
-  group: codeguard-${{ github.event.pull_request.number }}
+  # A new push replaces the review of the last one. Full scans never replace each other.
+  group: codeguard-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
+
+env:
+  CODEGUARD_CONTENT_PUBLIC_KEY: 'd9iWcDzWaLBntVdCT2ORuvoWLspStqDp3JmJBXuhTFE='  # local test key
 
 jobs:
   codeguard:
-    name: CodeGuard security review
+    # Two names, so a full scan is never taken for the pull request check.
+    name: ${{ github.event_name == 'pull_request' && 'CodeGuard security review' || 'CodeGuard full scan' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CODEGUARD_API_URL: 'https://clyde-unpurged-leland.ngrok-free.dev'
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 65 }}
     steps:
-      - name: Check out the pull request
+      - name: Download the CodeGuard runner
+        env:
+          CODEGUARD_API_URL: 'https://clyde-unpurged-leland.ngrok-free.dev'
+        run: curl -fsSL --retry 3 "$CODEGUARD_API_URL/api/ci/review-runner" -o "$RUNNER_TEMP/codeguard_review.py"
+
+      - name: Find the commit to scan
+        id: target
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 10
+        env:
+          TARGET_REF: ${{ inputs.target_ref }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/codeguard_review.py" resolve
+
+      - name: Check out the code to review
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
-          # The head commit itself, not GitHub's test-merge commit.
-          ref: ${{ github.event.pull_request.head.sha }}
+          # The pull request's head commit itself, not GitHub's test-merge commit.
+          ref: ${{ github.event.pull_request.head.sha || steps.target.outputs.sha }}
           path: head
           persist-credentials: false
 
       - name: Check out the base, to tell what is new
+        if: ${{ github.event_name == 'pull_request' }}
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
           persist-credentials: false
 
-      - name: Download the CodeGuard runner
-        run: curl -fsSL --retry 3 "$CODEGUARD_API_URL/api/ci/review-runner" -o "$RUNNER_TEMP/codeguard_review.py"
-
       - name: Fetch the rules and find candidates
-        timeout-minutes: 12
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 12 || 20 }}
+        env:
+          CODEGUARD_API_URL: 'https://clyde-unpurged-leland.ngrok-free.dev'
         run: python3 "$RUNNER_TEMP/codeguard_review.py" scan
 
       - name: Validate the candidates with GitHub Copilot
-        timeout-minutes: 12
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 12 || 28 }}
         env:
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -64,5 +88,6 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 4
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          # To write the pull request comment. A full scan writes none and gets no token.
+          GITHUB_TOKEN: ${{ github.event_name == 'pull_request' && github.token || '' }}
         run: python3 "$RUNNER_TEMP/codeguard_review.py" report
